@@ -16,7 +16,7 @@ import { LineActionsContext, isChangedLine } from "./lineActions";
 import type { DiffLineActions } from "./lineActions";
 import { SplitPanes } from "./SplitPanes";
 import { buildIntralineMap } from "./intraline";
-import { buildDiffMap, hideByteOrderMarkChange, maxLineWidth } from "./rows";
+import { buildDiffMap, hasTextChanges, hideByteOrderMarkChange, maxLineWidth } from "./rows";
 
 export interface DiffViewerProps {
   diff: FileDiff | null;
@@ -191,8 +191,10 @@ export function DiffViewer({
 
       {diff.binary ? (
         <DiffState>Binary file. Text preview is unavailable.</DiffState>
-      ) : diff.hunks.length === 0 ? (
-        <DiffState>{renamed ? "File contents are unchanged." : "No text changes to display."}</DiffState>
+      ) : !hasTextChanges(diff.hunks) ? (
+        // Like GitKraken: a rename, a mode change, a byte order mark or an
+        // ignored whitespace change leaves nothing to show.
+        <DiffState>File contents are unchanged.</DiffState>
       ) : (
         <HighlightContext.Provider value={highlight}>
         <IntralineContext.Provider value={intraline}>

@@ -105,10 +105,20 @@ function tokenize(text: string): string[] {
 // highlight would only say "everything changed".
 const MAX_CELLS = 250_000;
 
+// Letters (with their combining marks) and digits form the words a partial
+// change may be widened to.
+const WORD_CHAR = /[\p{L}\p{M}\p{N}]/u;
+// A common run shorter than this between two changes is a coincidence (one
+// shared letter in two different words), not something that stayed.
+const MIN_MATCH_RUN = 3;
+
 /**
- * Word-level difference between a removed and an added line. Returns `null`
- * when the lines share nothing worth pointing at -- then the whole-line color
- * already says it all.
+ * Character-level difference between a removed and an added line, the way
+ * GitKraken (Monaco) shows it: only the characters that changed, widened to
+ * the whole word when most of that word changed. Whitespace and line endings
+ * count, so a reindented line or a converted CRLF shows where it differs.
+ * Returns `null` when the lines share nothing worth pointing at -- then the
+ * whole-line color already says it all.
  */
 export function wordDiff(
   before: string,
@@ -116,8 +126,8 @@ export function wordDiff(
 ): { old: ChangeRange[]; new: ChangeRange[] } | null {
   if (before === after) return null;
 
-  const a = tokenize(before);
-  const b = tokenize(after);
+  const a = Array.from(before);
+  const b = Array.from(after);
 
   let prefix = 0;
   while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
@@ -128,26 +138,33 @@ export function wordDiff(
     && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
   ) suffix += 1;
 
-  const midA = a.slice(prefix, a.length - suffix);
-  const midB = b.slice(prefix, b.length - suffix);
-  if ((midA.length + 1) * (midB.length + 1) > MAX_CELLS) return null;
+  const midA = a.length - prefix - suffix;
+  const midB = b.length - prefix - suffix;
+  if ((midA + 1) * (midB + 1) > MAX_CELLS) return null;
 
-  // keepA[i] / keepB[j]: the token is part of the common subsequence.
-  const keepA = new Array<boolean>(midA.length).fill(false);
-  const keepB = new Array<boolean>(midB.length).fill(false);
-  const width = midB.length + 1;
-  const table = new Uint32Array((midA.length + 1) * width);
-  for (let i = midA.length - 1; i >= 0; i -= 1) {
-    for (let j = midB.length - 1; j >= 0; j -= 1) {
-      table[i * width + j] = midA[i] === midB[j]
+  // matchA[i] is the index in `b` that a[i] is kept as, or -1.
+  const matchA = new Int32Array(a.length).fill(-1);
+  const matchB = new Int32Array(b.length).fill(-1);
+  const keep = (i: number, j: number) => {
+    matchA[i] = j;
+    matchB[j] = i;
+  };
+  for (let i = 0; i < prefix; i += 1) keep(i, i);
+  for (let i = 1; i <= suffix; i += 1) keep(a.length - i, b.length - i);
+
+  const width = midB + 1;
+  const table = new Uint32Array((midA + 1) * width);
+  for (let i = midA - 1; i >= 0; i -= 1) {
+    for (let j = midB - 1; j >= 0; j -= 1) {
+      table[i * width + j] = a[prefix + i] === b[prefix + j]
         ? table[(i + 1) * width + j + 1] + 1
         : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
     }
   }
-  for (let i = 0, j = 0; i < midA.length && j < midB.length;) {
-    if (midA[i] === midB[j]) {
-      keepA[i] = true;
-      keepB[j] = true;
+  const pairs: [number, number][] = [];
+  for (let i = 0, j = 0; i < midA && j < midB;) {
+    if (a[prefix + i] === b[prefix + j]) {
+      pairs.push([prefix + i, prefix + j]);
       i += 1;
       j += 1;
     } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
@@ -156,41 +173,95 @@ export function wordDiff(
       j += 1;
     }
   }
+  for (let start = 0; start < pairs.length;) {
+    let end = start + 1;
+    while (
+      end < pairs.length
+      && pairs[end][0] === pairs[end - 1][0] + 1
+      && pairs[end][1] === pairs[end - 1][1] + 1
+    ) end += 1;
+    if (end - start >= MIN_MATCH_RUN) for (let k = start; k < end; k += 1) keep(pairs[k][0], pairs[k][1]);
+    start = end;
+  }
 
-  const sharedChars = (tokens: string[], keep: boolean[]) => {
-    let chars = 0;
-    tokens.forEach((token, index) => {
-      const middle = index - prefix;
-      if (middle < 0 || middle >= keep.length || keep[middle]) chars += token.trim().length;
-    });
-    return chars;
-  };
   // Two lines that share only a bracket or two were rewritten, not edited.
-  const shared = Math.min(sharedChars(a, keepA), sharedChars(b, keepB));
-  if (shared === 0 || shared * 4 < Math.min(visibleLength(before), visibleLength(after))) return null;
+  const shared = (chars: readonly string[], match: Int32Array) => chars.reduce(
+    (sum, char, index) => sum + (match[index] >= 0 && char.trim() !== "" ? 1 : 0),
+    0,
+  );
+  const sharedChars = Math.min(shared(a, matchA), shared(b, matchB));
+  if (sharedChars === 0 || sharedChars * 4 < Math.min(visibleLength(before), visibleLength(after))) return null;
 
   return {
-    old: changedRanges(before, a, prefix, keepA),
-    new: changedRanges(after, b, prefix, keepB),
+    old: changedRanges(a, widenToWords(a, matchA, b, matchB)),
+    new: changedRanges(b, widenToWords(b, matchB, a, matchA)),
   };
 }
 
-function changedRanges(text: string, tokens: string[], prefix: number, keep: boolean[]): ChangeRange[] {
-  const ranges: [number, number][] = [];
-  let offset = 0;
-  for (let index = 0; index < prefix; index += 1) offset += tokens[index].length;
+function wordAt(chars: readonly string[], index: number): [number, number] | null {
+  if (!WORD_CHAR.test(chars[index])) return null;
+  let start = index;
+  while (start > 0 && WORD_CHAR.test(chars[start - 1])) start -= 1;
+  let end = index + 1;
+  while (end < chars.length && WORD_CHAR.test(chars[end])) end += 1;
+  return [start, end];
+}
 
-  keep.forEach((kept, index) => {
-    const start = offset;
-    offset += tokens[prefix + index].length;
-    if (kept) return;
-    const last = ranges[ranges.length - 1];
-    // A single space between two changed words reads as one change.
-    if (last && (last[1] === start || /^\s$/.test(text.slice(last[1], start)))) last[1] = offset;
-    else ranges.push([start, offset]);
+// A word whose characters mostly changed is marked whole: "cat" -> "kitten"
+// reads as a new word, "colours" -> "colors" as one dropped letter. The test is
+// Monaco's: the kept characters of the word and of its counterpart on the other
+// side must make up at least two thirds of both words together.
+function widenToWords(
+  chars: readonly string[],
+  match: Int32Array,
+  other: readonly string[],
+  otherMatch: Int32Array,
+): boolean[] {
+  const changed = Array.from(match, (partner) => partner < 0);
+
+  for (let index = 0; index < chars.length;) {
+    const word = wordAt(chars, index);
+    if (!word) {
+      index += 1;
+      continue;
+    }
+    const [start, end] = word;
+    index = end;
+    let kept = 0;
+    let counterpart: [number, number] | null = null;
+    for (let at = start; at < end; at += 1) {
+      if (match[at] < 0) continue;
+      kept += 1;
+      counterpart ??= wordAt(other, match[at]);
+    }
+    if (kept === end - start) continue;
+
+    let equal = kept;
+    let total = end - start;
+    if (counterpart) {
+      for (let at = counterpart[0]; at < counterpart[1]; at += 1) if (otherMatch[at] >= 0) equal += 1;
+      total += counterpart[1] - counterpart[0];
+    }
+    if (equal < (total * 2) / 3) for (let at = start; at < end; at += 1) changed[at] = true;
+  }
+
+  return changed;
+}
+
+// Changed characters as UTF-16 ranges. A single whitespace character between
+// two changes reads as one change.
+function changedRanges(chars: readonly string[], changed: readonly boolean[]): ChangeRange[] {
+  const runs: [number, number][] = [];
+  changed.forEach((isChanged, index) => {
+    if (!isChanged) return;
+    const last = runs[runs.length - 1];
+    if (last && (last[1] === index || (last[1] === index - 1 && /^\s$/.test(chars[index - 1])))) last[1] = index + 1;
+    else runs.push([index, index + 1]);
   });
 
-  return ranges;
+  const offsets = [0];
+  for (const char of chars) offsets.push(offsets[offsets.length - 1] + char.length);
+  return runs.map(([start, end]) => [offsets[start], offsets[end]] as const);
 }
 
 // Characters of the longest common token subsequence of two lines, whitespace
@@ -223,21 +294,124 @@ function pairByPosition(old: readonly DiffLine[], next: readonly DiffLine[], int
   for (let index = 0; index < count; index += 1) into.push([old[index] ?? null, next[index] ?? null]);
 }
 
+// Beyond this many edits the two sides of a block have little text in common
+// and the exact pass stops looking; the similarity pass takes over.
+const MAX_EXACT_EDITS = 1_000;
+
+// A line that only changed its line ending (CRLF <-> LF) still has to be
+// reported by Git, but it is the same line.
+const lineText = (line: DiffLine) => line.content.endsWith("\r") ? line.content.slice(0, -1) : line.content;
+
 /**
- * Lays the two sides of a change block next to each other. Lines that are
- * clearly the same line edited are put on one row (the anchors); the lines
- * between two anchors pair up by position, and the shorter side is padded at
- * the end of that stretch. The anchors are the pairs of the line alignment
- * that keeps the most characters in common, so one similar-looking line
- * cannot pull the whole block out of order.
+ * Index pairs of the longest run of lines that are identical apart from their
+ * line ending (Myers' O((N+M)D) diff, so a whole-file rewrite that touched only
+ * line endings stays cheap). Absorbed context lines never match: they sit on
+ * both sides on purpose and are placed by the similarity pass.
+ */
+function equalLinePairs(old: readonly DiffLine[], next: readonly DiffLine[]): [number, number][] {
+  return matchKeys(
+    old.map((line) => (line.kind === "context" ? null : lineText(line))),
+    next.map((line) => (line.kind === "context" ? null : lineText(line))),
+  ) ?? [];
+}
+
+/**
+ * Index pairs of the longest common subsequence of two key lists, where a
+ * `null` key matches nothing. Myers' O((N+M)D): cheap when the lists are
+ * mostly equal, which is the common case. Returns `null` when more than
+ * `MAX_EXACT_EDITS` edits separate them.
+ */
+function matchKeys(a: readonly (string | null)[], b: readonly (string | null)[]): [number, number][] | null {
+  const n = a.length;
+  const m = b.length;
+  const same = (i: number, j: number) => a[i] !== null && a[i] === b[j];
+  const limit = Math.min(n + m, MAX_EXACT_EDITS);
+  const offset = limit + 1;
+  const v = new Int32Array(2 * limit + 3);
+  const trace: Int32Array[] = [];
+
+  for (let d = 0; d <= limit; d += 1) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])
+        ? v[offset + k + 1]
+        : v[offset + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && same(x, y)) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) return backtrack(trace, offset, n, m, same);
+    }
+  }
+  return null;
+}
+
+function backtrack(
+  trace: readonly Int32Array[],
+  offset: number,
+  n: number,
+  m: number,
+  same: (i: number, j: number) => boolean,
+): [number, number][] {
+  const pairs: [number, number][] = [];
+  let x = n;
+  let y = m;
+  for (let d = trace.length - 1; d >= 0; d -= 1) {
+    const v = trace[d];
+    const k = x - y;
+    const prevK = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? k + 1 : k - 1;
+    const prevX = d === 0 ? 0 : v[offset + prevK];
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY && same(x - 1, y - 1)) {
+      x -= 1;
+      y -= 1;
+      pairs.push([x, y]);
+    }
+    if (d > 0) {
+      x = prevX;
+      y = prevY;
+    }
+  }
+  return pairs.reverse();
+}
+
+/**
+ * Lays the two sides of a change block next to each other. Lines that differ
+ * only in their line ending are put on one row first, the way GitKraken lines
+ * up a file whose endings were converted along with a real edit. Between those,
+ * lines that are clearly the same line edited are put on one row (the anchors);
+ * the lines between two anchors pair up by position, and the shorter side is
+ * padded at the end of that stretch. The anchors are the pairs of the line
+ * alignment that keeps the most characters in common, so one similar-looking
+ * line cannot pull the whole block out of order.
  */
 export function alignBlock(block: ChangeBlock): AlignedPair[] {
   const old = block.deletions;
   const next = block.additions;
   const rows: AlignedPair[] = [];
-  if (old.length === 0 || next.length === 0 || old.length * next.length > MAX_ALIGN_PAIRS) {
+  if (old.length === 0 || next.length === 0) {
     pairByPosition(old, next, rows);
     return rows;
+  }
+
+  let fromOld = 0;
+  let fromNext = 0;
+  for (const [i, j] of equalLinePairs(old, next)) {
+    alignSimilar(old.slice(fromOld, i), next.slice(fromNext, j), rows);
+    rows.push([old[i], next[j]]);
+    fromOld = i + 1;
+    fromNext = j + 1;
+  }
+  alignSimilar(old.slice(fromOld), next.slice(fromNext), rows);
+  return rows;
+}
+
+function alignSimilar(old: readonly DiffLine[], next: readonly DiffLine[], rows: AlignedPair[]) {
+  if (old.length === 0 || next.length === 0 || old.length * next.length > MAX_ALIGN_PAIRS) {
+    pairByPosition(old, next, rows);
+    return;
   }
 
   // An absorbed context line is not an edit of anything; anchoring it to its
@@ -290,24 +464,88 @@ export function alignBlock(block: ChangeBlock): AlignedPair[] {
     }
   }
   pairByPosition(old.slice(fromOld), next.slice(fromNext), rows);
+}
 
+// Above this many content lines left unmatched between two anchors, the blank
+// lines in that stretch are not matched either: the stretch is one rewrite,
+// and a blank line kept in its middle would split it in two.
+const MAX_BLANK_ANCHORED_REWRITE = 5;
+
+const trimmed = (line: DiffLine) => line.content.trim();
+
+/**
+ * Lays a hunk out the way GitKraken (Monaco) does instead of following Git's
+ * line classification. Lines that are equal apart from surrounding whitespace
+ * and line ending are lined up first; blank lines only between those; the rest
+ * pair up by similarity. A pair whose two sides are not the same Git line is a
+ * change, even when Git called one of them context, so a reindented line shows
+ * as edited and a blank line Git happened to keep can sit inside a rewrite.
+ * The `DiffLine` objects are Git's own, so line actions still follow Git.
+ * Returns `null` when the two sides are too far apart for the exact pass.
+ */
+export function alignHunk(lines: readonly DiffLine[]): AlignedPair[] | null {
+  const old = lines.filter((line) => line.kind === "context" || line.kind === "deletion");
+  const next = lines.filter((line) => line.kind === "context" || line.kind === "addition");
+  const content = (line: DiffLine) => trimmed(line) || null;
+  const anchors = matchKeys(old.map(content), next.map(content));
+  if (!anchors) return null;
+
+  const rows: AlignedPair[] = [];
+  let fromOld = 0;
+  let fromNext = 0;
+  for (const [i, j] of anchors) {
+    alignGap(old.slice(fromOld, i), next.slice(fromNext, j), rows);
+    rows.push([old[i], next[j]]);
+    fromOld = i + 1;
+    fromNext = j + 1;
+  }
+  alignGap(old.slice(fromOld), next.slice(fromNext), rows);
   return rows;
+}
+
+function alignGap(old: readonly DiffLine[], next: readonly DiffLine[], rows: AlignedPair[]) {
+  if (old.length === 0 || next.length === 0) {
+    pairByPosition(old, next, rows);
+    return;
+  }
+
+  const contentLines = [...old, ...next].filter((line) => trimmed(line) !== "").length;
+  const blank = (line: DiffLine) => (trimmed(line) === "" ? "" : null);
+  const blanks = contentLines > MAX_BLANK_ANCHORED_REWRITE
+    ? []
+    : matchKeys(old.map(blank), next.map(blank)) ?? [];
+
+  let fromOld = 0;
+  let fromNext = 0;
+  for (const [i, j] of blanks) {
+    alignSimilar(old.slice(fromOld, i), next.slice(fromNext, j), rows);
+    rows.push([old[i], next[j]]);
+    fromOld = i + 1;
+    fromNext = j + 1;
+  }
+  alignSimilar(old.slice(fromOld), next.slice(fromNext), rows);
 }
 
 /** Changed character ranges for every removed/added line that has a partner. */
 export function buildIntralineMap(hunks: readonly DiffHunk[]): IntralineMap {
   const map = new Map<DiffLine, readonly ChangeRange[]>();
+  const highlight = (removed: DiffLine | null, added: DiffLine | null) => {
+    if (removed?.kind !== "deletion" || added?.kind !== "addition") return;
+    const diff = wordDiff(removed.content, added.content);
+    if (!diff) return;
+    if (diff.old.length > 0) map.set(removed, diff.old);
+    if (diff.new.length > 0) map.set(added, diff.new);
+  };
 
   for (const hunk of hunks) {
+    const aligned = alignHunk(hunk.lines);
+    if (aligned) {
+      for (const [removed, added] of aligned) highlight(removed, added);
+      continue;
+    }
     for (const part of hunkParts(hunk.lines)) {
       if (part.kind !== "change") continue;
-      for (const [removed, added] of alignBlock(part.block)) {
-        if (removed?.kind !== "deletion" || added?.kind !== "addition") continue;
-        const diff = wordDiff(removed.content, added.content);
-        if (!diff) continue;
-        if (diff.old.length > 0) map.set(removed, diff.old);
-        if (diff.new.length > 0) map.set(added, diff.new);
-      }
+      for (const [removed, added] of alignBlock(part.block)) highlight(removed, added);
     }
   }
 
@@ -343,7 +581,10 @@ export function segmentLine(
       const range = ranges[rangeIndex];
       const inside = range !== undefined && range[0] <= cursor;
       const stop = Math.min(end, range === undefined ? end : inside ? range[1] : range[0]);
-      const text = piece.text.slice(cursor - offset, stop - offset);
+      // A removed or added carriage return has no glyph; a space gives the
+      // highlight a box to color, like GitKraken's end-of-line mark.
+      const raw = piece.text.slice(cursor - offset, stop - offset);
+      const text = inside ? raw.replace(/\r/g, " ") : raw;
       const last = segments[segments.length - 1];
       if (last && last.cls === piece.cls && last.changed === inside) last.text += text;
       else segments.push({ text, cls: piece.cls, changed: inside });

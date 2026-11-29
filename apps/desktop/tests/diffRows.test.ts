@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { buildIntralineMap, segmentLine, wordDiff } from "../src/components/diff/intraline";
-import { buildDiffMap, hideByteOrderMarkChange, toSplitRows } from "../src/components/diff/rows";
+import { buildDiffMap, hasTextChanges, hideByteOrderMarkChange, toSplitRows } from "../src/components/diff/rows";
 import type { DiffHunk, DiffLine } from "../src/lib/types";
 
 function del(old_line: number, content: string): DiffLine {
@@ -39,13 +39,37 @@ test("no-newline markers take no row in any view", () => {
   assert.equal(buildDiffMap([hunk], "inline").totalRows, 2);
 });
 
-test("the changed word is highlighted on both sides", () => {
-  const before = "      - {item: 'minecraft:copper_ingot', amount: 7}";
-  const after = "      - {item: 'minecraft:raw_copper', amount: 7}";
+function changedText(before: string, after: string): [string[], string[]] | null {
   const diff = wordDiff(before, after);
-  assert.ok(diff);
-  assert.deepEqual(diff.old.map(([s, e]) => before.slice(s, e)), ["copper_ingot"]);
-  assert.deepEqual(diff.new.map(([s, e]) => after.slice(s, e)), ["raw_copper"]);
+  if (!diff) return null;
+  return [diff.old.map(([s, e]) => before.slice(s, e)), diff.new.map(([s, e]) => after.slice(s, e))];
+}
+
+test("only the changed characters are highlighted on both sides", () => {
+  assert.deepEqual(
+    changedText("      - {item: 'minecraft:copper_ingot', amount: 7}", "      - {item: 'minecraft:raw_copper', amount: 7}"),
+    [["_ingot"], ["raw_"]],
+  );
+});
+
+// Observed in GitKraken on the diff lab (D04, D06, D14, D18).
+test("a mostly rewritten word is highlighted whole, a slightly edited one is not", () => {
+  assert.deepEqual(changedText("keeps its colours after", "keeps its colors after"), [["u"], []]);
+  assert.deepEqual(changedText("return scaled + 7;", "return scaled + 70;"), [[], ["0"]]);
+  assert.deepEqual(changedText("color: #336699;", "color: #556699;"), [["33"], ["55"]]);
+  assert.deepEqual(changedText("emoji: 🐱 cat 🐈", "emoji: 🐱 kitten 🐈"), [["cat"], ["kitten"]]);
+  assert.deepEqual(changedText("tabs:\tone two three", "tabs:\tone two THREE"), [["three"], ["THREE"]]);
+  assert.deepEqual(
+    changedText("closes the dialog without saving.", "closes the dialog and discards the draft."),
+    [["without saving"], ["and discards the draft"]],
+  );
+});
+
+test("whitespace and line ending changes are highlighted where they differ", () => {
+  assert.deepEqual(changedText("  host: localhost", "    host: localhost"), [[], ["  "]]);
+  assert.deepEqual(changedText("line one", "line one   "), [[], ["   "]]);
+  assert.deepEqual(changedText("using System;\r", "using System;"), [["\r"], []]);
+  assert.deepEqual(segmentLine("a;\r", null, [[2, 3]]).map((segment) => segment.text), ["a;", " "]);
 });
 
 test("an identical line or an unrelated rewrite gets no word highlight", () => {
@@ -165,4 +189,57 @@ test("a first line that changed beyond its byte order mark stays changed", () =>
   const hunk = { header: "", old_start: 1, old_count: 1, new_start: 1, new_count: 1, lines: [del(1, "﻿a"), add(1, "b")] } as DiffHunk;
   const diff = { hunks: [hunk] };
   assert.equal(hideByteOrderMarkChange(diff), diff);
+});
+
+test("a file whose line endings were converted along with an insertion lines up like GitKraken", () => {
+  // Git reports every line as changed; GitKraken still pairs each old line
+  // with its CRLF twin and pads only the inserted lines. Large enough that
+  // the similarity pass alone would give up and pair by position.
+  const before = Array.from({ length: 300 }, (_, index) => `line ${index + 1} ${"x".repeat(index % 7)}`);
+  const after = [...before.slice(0, 150), "inserted one", "inserted two", ...before.slice(150)];
+  const lines = [
+    ...before.map((content, index) => del(index + 1, content)),
+    ...after.map((content, index) => add(index + 1, `${content}\r`)),
+  ];
+
+  const rows = toSplitRows(lines);
+  assert.equal(rows.length, 302);
+  const padded = rows.filter((row) => !row.left || !row.right);
+  assert.deepEqual(padded.map((row) => row.right?.content), ["inserted one\r", "inserted two\r"]);
+  for (const row of rows) {
+    if (row.left && row.right) assert.equal(`${row.left.content}\r`, row.right.content);
+  }
+  assert.ok(rows.every((row) => row.change));
+});
+
+test("a hunk is laid out by trimmed content, with blank lines matched only between them", () => {
+  // trailing.txt from the diff lab (D05). Git keeps the old blank line as
+  // context and deletes "line six"; GitKraken pairs "line six" with its
+  // trailing-space version and treats the blank lines as removed and added.
+  const at = (kind: DiffLine["kind"], old_line: number | null, new_line: number | null, content: string): DiffLine =>
+    ({ kind, old_line, new_line, content });
+  const lines = [
+    at("deletion", 1, null, "line one"), at("addition", null, 1, "line one   "), at("context", 2, 2, "line two"),
+    at("deletion", 3, null, "line three"), at("addition", null, 3, ""), at("addition", null, 4, "line three\t"),
+    at("context", 4, 5, "line four"), at("addition", null, 6, "line six  "), at("addition", null, 7, ""),
+    at("context", 5, 8, ""), at("deletion", 6, null, "line six"), at("context", 7, 9, "line seven"),
+  ];
+  const rows = toSplitRows(lines);
+  assert.deepEqual(rows.map((row) => [row.left?.old_line ?? null, row.right?.new_line ?? null, row.change]), [
+    [1, 1, true], [2, 2, false], [null, 3, true], [3, 4, true], [4, 5, false],
+    [5, null, true], [6, 6, true], [null, 7, true], [null, 8, true], [7, 9, false],
+  ]);
+  // The blank line Git kept is shown as removed, but keeps its kind, so no
+  // line action targets it.
+  assert.equal(rows[5].left?.kind, "context");
+
+  const map = buildIntralineMap([{ header: "", old_start: 1, old_count: 7, new_start: 1, new_count: 9, lines } as DiffHunk]);
+  assert.deepEqual(map.get(lines[7]), [[8, 10]]);
+});
+
+test("a diff left with only a folded byte order mark has no text changes", () => {
+  const hunk = { header: "", old_start: 1, old_count: 2, new_start: 1, new_count: 2, lines: [del(1, "﻿a"), add(1, "a"), ctx(2, "b")] } as DiffHunk;
+  assert.equal(hasTextChanges([hunk]), true);
+  assert.equal(hasTextChanges(hideByteOrderMarkChange({ hunks: [hunk] }).hunks), false);
+  assert.equal(hasTextChanges([]), false);
 });

@@ -1,6 +1,6 @@
 import type { DiffHunk, DiffLine } from "../../lib/types";
 import type { DiffViewMode } from "./DiffParts";
-import { alignBlock, hunkParts } from "./intraline";
+import { alignBlock, alignHunk, hunkParts } from "./intraline";
 
 export interface SplitRow {
   left: DiffLine | null;
@@ -26,9 +26,13 @@ export interface DiffMap {
   totalRows: number;
 }
 
-// Pairs each run of deletions with the additions that replaced it, so the two
-// sides line up even when the runs have different lengths.
+// Lines the two sides up the way GitKraken does (see `alignHunk`); a row is a
+// change unless both sides are the same Git context line. Falls back to pairing
+// each run of deletions with the additions that replaced it.
 export function toSplitRows(lines: readonly DiffLine[]): SplitRow[] {
+  const aligned = alignHunk(lines);
+  if (aligned) return aligned.map(([left, right]) => ({ left, right, change: left !== right }));
+
   const rows: SplitRow[] = [];
 
   for (const part of hunkParts(lines)) {
@@ -153,4 +157,9 @@ export function hideByteOrderMarkChange<T extends { hunks: DiffHunk[] }>(diff: T
   });
 
   return { ...diff, hunks: [{ ...first, lines }, ...diff.hunks.slice(1)] };
+}
+
+/** Whether any hunk still adds or removes a line once display folding is done. */
+export function hasTextChanges(hunks: readonly DiffHunk[]): boolean {
+  return hunks.some((hunk) => hunk.lines.some((line) => line.kind === "addition" || line.kind === "deletion"));
 }
